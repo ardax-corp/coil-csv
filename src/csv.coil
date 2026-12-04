@@ -1,6 +1,6 @@
 // Package root. RFC 4180 CSV (comma, quoted fields, `""` escapes, `\n` / `\r\n`).
 // No native, no dload, no FFI. Rows are `Vec<Vec<string>>`.
-use string::{from_bytes, to_bytes};
+use string::{from_bytes, to_bytes, slice_bytes};
 
 /// Why `parse` rejected its input.
 ///
@@ -53,8 +53,10 @@ fn append_bytes(Vec<byte> out, Vec<byte> b) {
     }
 }
 
+// Reads the input string in place (`s[i]` is its byte), so parsing copies
+// only the fields it returns.
 class Parser {
-    bytes: Vec<byte>,
+    bytes: string,
     i: int,
     pub line: int,
     pub col: int,
@@ -80,7 +82,7 @@ class Csv {
 }
 
 impl Parser {
-    pub static fn new(Vec<byte> bytes) -> Parser {
+    pub static fn new(string bytes) -> Parser {
         return new Parser(bytes, 0, 1, 1);
     }
 
@@ -131,11 +133,11 @@ impl Parser {
             if self.peek_eq("\n") {
                 self.bump();
             }
-            return ();
+            return;
         }
         if self.peek_eq("\n") {
             self.bump();
-            return ();
+            return;
         }
         raise invalid(self.line, self.col, "expected record separator");
     }
@@ -168,14 +170,12 @@ impl Parser {
         let start_col = self.col;
         let b = self.bytes;
         let start = self.i;
-        let out: Vec<byte> = Vec::new();
         let i = start;
         while i < b.len() {
             let c = b[i];
             if c == "," || c == "\n" || c == "\r" || c == "\"" {
                 break;
             }
-            out.push(c);
             i = i + 1;
         }
         self.advance_to(i);
@@ -184,7 +184,12 @@ impl Parser {
                 raise invalid(self.line, self.col, "unescaped quote in unquoted field");
             }
         }
-        return bytes_to_s(out, start_line, start_col)?;
+        // The field ends next to an ASCII byte (or the end), so the slice
+        // never splits a character.
+        return match slice_bytes(b, start, i) {
+            Result::Ok(x) => x,
+            Result::Err(_) => raise utf8_err(start_line, start_col),
+        };
     }
 
     fn parse_quoted() -> Result<string, CsvError> {
@@ -312,7 +317,7 @@ impl Csv {
     /// assert!(rows[1][0] == "apple" && rows[1][1] == "3");
     /// ```
     pub static fn parse(string s) -> Result<Vec<Vec<string>>, CsvError> {
-        let p = Parser::new(to_bytes(s));
+        let p = Parser::new(s);
         return p.parse_all()?;
     }
 
