@@ -112,34 +112,11 @@ impl Parser {
         return self.bytes[self.i];
     }
 
-    // Coil `&&` / `||` evaluate both sides; never pair `at_end` with `cur()` in one expr.
     fn peek_eq(byte c) -> bool {
         if self.at_end() {
             return false;
         }
         return self.cur() == c;
-    }
-
-    fn at_record_end() -> bool {
-        if self.peek_eq("\n") {
-            return true;
-        }
-        return self.peek_eq("\r");
-    }
-
-    fn consume_record_end() -> Result<(), CsvError> {
-        if self.peek_eq("\r") {
-            self.bump();
-            if self.peek_eq("\n") {
-                self.bump();
-            }
-            return;
-        }
-        if self.peek_eq("\n") {
-            self.bump();
-            return;
-        }
-        raise invalid(self.line, self.col, "expected record separator");
     }
 
     // Moves the cursor to `j` (at most the input's end), keeping `line` and
@@ -163,33 +140,6 @@ impl Parser {
             self.col = self.col + (j - self.i);
         }
         self.i = j;
-    }
-
-    fn parse_unquoted() -> Result<string, CsvError> {
-        let start_line = self.line;
-        let start_col = self.col;
-        let b = self.bytes;
-        let start = self.i;
-        let i = start;
-        while i < b.len() {
-            let c = b[i];
-            if c == "," || c == "\n" || c == "\r" || c == "\"" {
-                break;
-            }
-            i = i + 1;
-        }
-        self.advance_to(i);
-        if i < b.len() {
-            if b[i] == "\"" {
-                raise invalid(self.line, self.col, "unescaped quote in unquoted field");
-            }
-        }
-        // The field ends next to an ASCII byte (or the end), so the slice
-        // never splits a character.
-        return match slice_bytes(b, start, i) {
-            Result::Ok(x) => x,
-            Result::Err(_) => raise utf8_err(start_line, start_col),
-        };
     }
 
     fn parse_quoted() -> Result<string, CsvError> {
@@ -223,38 +173,91 @@ impl Parser {
         return bytes_to_s(out, start_line, start_col)?;
     }
 
-    fn parse_field() -> Result<string, CsvError> {
-        if self.peek_eq("\"") {
-            return self.parse_quoted()?;
-        }
-        return self.parse_unquoted()?;
-    }
-
-    fn parse_record() -> Result<Vec<string>, CsvError> {
-        let row: Vec<string> = Vec::new();
-        row.push(self.parse_field()?);
-        while self.peek_eq(",") {
-            self.bump();
-            row.push(self.parse_field()?);
-        }
-        return row;
-    }
-
+    // One loop over the input: unquoted fields are scanned and sliced
+    // here, quoted ones (rare) go through `parse_quoted`. `line_start` is
+    // where the current line starts, so a column is `i - line_start + 1`.
     pub fn parse_all() -> Result<Vec<Vec<string>>, CsvError> {
         let rows: Vec<Vec<string>> = Vec::new();
-        if self.at_end() {
+        let b = self.bytes;
+        let n = b.len();
+        let i = self.i;
+        if i >= n {
             return rows;
         }
+        let line = self.line;
+        let line_start = i - (self.col - 1);
         while true {
-            rows.push(self.parse_record()?);
-            if self.at_end() {
+            let row: Vec<string> = Vec::new();
+            while true {
+                if i < n && b[i] == "\"" {
+                    self.i = i;
+                    self.line = line;
+                    self.col = i - line_start + 1;
+                    row.push(self.parse_quoted()?);
+                    i = self.i;
+                    line = self.line;
+                    line_start = i - (self.col - 1);
+                } else {
+                    let start = i;
+                    while i < n {
+                        let c = b[i];
+                        if c == "," || c == "\n" || c == "\r" || c == "\"" {
+                            break;
+                        }
+                        i = i + 1;
+                    }
+                    if i < n && b[i] == "\"" {
+                        raise invalid(
+                            line,
+                            i - line_start + 1,
+                            "unescaped quote in unquoted field",
+                        );
+                    }
+                    // The field ends next to an ASCII byte (or the end), so
+                    // the slice never splits a character.
+                    row.push(
+                        match slice_bytes(b, start, i) {
+                            Result::Ok(x) => x,
+                            Result::Err(_) => raise utf8_err(line, start - line_start + 1),
+                        },
+                    );
+                }
+                if i < n && b[i] == "," {
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+            rows.push(row);
+            if i >= n {
                 break;
             }
-            self.consume_record_end()?;
-            if self.at_end() {
+            // A record ends at `\n`, `\r\n` or a lone `\r` (which, as a
+            // byte of the line, only moves the column on).
+            let c = b[i];
+            if c == "\r" {
+                i = i + 1;
+                if i < n && b[i] == "\n" {
+                    i = i + 1;
+                    line = line + 1;
+                    line_start = i;
+                }
+            } else {
+                if c == "\n" {
+                    i = i + 1;
+                    line = line + 1;
+                    line_start = i;
+                } else {
+                    raise invalid(line, i - line_start + 1, "expected record separator");
+                }
+            }
+            if i >= n {
                 break;
             }
         }
+        self.i = i;
+        self.line = line;
+        self.col = i - line_start + 1;
         return rows;
     }
 }
